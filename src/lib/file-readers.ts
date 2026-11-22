@@ -1233,3 +1233,229 @@ export function conversionHint(file: File): string {
 }
 
 
+
+/*============================== صور صفحات PDF (للملفات الممسوحة) ==============*/
+
+/** صورة صفحة مستخرجة من PDF (عادةً JPEG من تدفق DCTDecode). */
+export type PdfPageImage = {
+  jpegBytes: Uint8Array;
+  xPt: number;
+  yPt: number;
+  wPt: number;
+  hPt: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+};
+
+/** استخراج صور الصفحات من PDF (للملفات الممسوحة ضوئيًا بلا نص). */
+export async function extractPdfPageImages(file: File): Promise<PdfPageImage[]> {
+  const arrayBuffer = await file.arrayBuffer();
+  const data = new Uint8Array(arrayBuffer);
+
+  if (decodePdfBytes(data.slice(0, 5)) !== "%PDF-") {
+    throw new Error("الملف ليس صيغة PDF صالحة.");
+  }
+
+  const objs = scanPdfObjects(data).map((o) => loadPdfObject(data, o));
+  const extras = await expandObjStreams(objs);
+  const byNum = new Map<number, PdfObject>();
+  for (const o of objs) byNum.set(o.num, o);
+  for (const o of extras) if (!byNum.has(o.num)) byNum.set(o.num, o);
+
+  const kids = findPdfPages(byNum);
+  const result: PdfPageImage[] = [];
+
+  const resolveResources = (dict: string, seen: Set<number> = new Set()): string => {
+    const rr = dict.match(/\/Resources\s+(\d+)\s+\d+\s+R/);
+    if (rr) {
+      const ro = byNum.get(+rr[1]);
+      if (ro) return ro.dictText;
+    }
+    const inline = dict.match(/\/Resources\s*<<([\s\S]*?)>>/);
+    if (inline) return "<<" + inline[1] + ">>";
+    const parentRef = dict.match(/\/Parent\s+(\d+)\s+\d+\s+R/);
+    if (parentRef) {
+      const pnum = +parentRef[1];
+      if (!seen.has(pnum)) {
+        seen.add(pnum);
+        const po = byNum.get(pnum);
+        if (po) return resolveResources(po.dictText, seen);
+      }
+    }
+    return dict;
+  };
+
+  const xobjectMap = (resText: string): Map<string, number> => {
+    const m = new Map<string, number>();
+    const sec = resText.match(/\/XObject\s*<<([\s\S]*?)>>/);
+    if (!sec) return m;
+    for (const ent of sec[1].matchAll(/\/([\w.+#-]+)\s+(\d+)\s+\d+\s+R/g)) {
+      m.set(ent[1], +ent[2]);
+    }
+    return m;
+  };
+
+  const mul = (a: number[], mm: number[]): number[] => {
+    const [a1, b1, c1, d1, e1, f1] = a;
+    const [a2, b2, c2, d2, e2, f2] = mm;
+    return [
+      a1 * a2 + c1 * b2,
+      b1 * a2 + d1 * b2,
+      a1 * c2 + c1 * d2,
+      b1 * c2 + d1 * d2,
+      a1 * e2 + c1 * f2 + e1,
+      b1 * e2 + d1 * f2 + f1,
+    ];
+  };
+
+  const bboxOf = (ctm: number[]) => {
+    const [a, b, c, d, e, f] = ctm;
+    const pts = [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+      [1, 1],
+    ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
+    let xmin = Infinity,
+      ymin = Infinity,
+      xmax = -Infinity,
+      ymax = -Infinity;
+    for (const [x, y] of pts) {
+      if (x < xmin) xmin = x;
+      if (y < ymin) ymin = y;
+      if (x > xmax) xmax = x;
+      if (y > ymax) ymax = y;
+    }
+    return { x: xmin, y: ymin, w: xmax - xmin, h: ymax - ymin };
+  };
+
+  for (const pageNum of kids) {
+    const page = byNum.get(pageNum);
+    if (!page) continue;
+
+    const resText = resolveResources(page.dictText);
+    const xmap = xobjectMap(resText);
+
+    // MediaBox (قد يُورَث)
+    let mb = page.dictText.match(/\/MediaBox\s*\[([^\]]*)\]/);
+    if (!mb) {
+      const parentRef = page.dictText.match(/\/Parent\s+(\d+)\s+\d+\s+R/);
+      if (parentRef) {
+        const po = byNum.get(+parentRef[1]);
+        if (po) mb = po.dictText.match(/\/MediaBox\s*\[([^\]]*)\]/);
+      }
+    }
+    let pageW = 595.28,
+      pageH = 841.89;
+    if (mb) {
+      const nums = mb[1].trim().split(/\s+/).map(Number);
+      if (nums.length >= 4) {
+        pageW = nums[2] - nums[0];
+        pageH = nums[3] - nums[1];
+      }
+    }
+
+    // /Contents
+    const contentNums: number[] = [];
+    const cRef = page.dictText.match(/\/Contents\s+(\d+)\s+\d+\s+R/);
+    if (cRef) contentNums.push(+cRef[1]);
+    const cArr = page.dictText.match(/\/Contents\s*\[([\s\S]*?)\]/);
+    if (cArr) for (const r of cArr[1].match(/\d+\s+\d+\s+R/g) || []) contentNums.push(parseInt(r, 10));
+
+    const placements: { name: string; ctm: number[] }[] = [];
+    for (const cn of contentNums) {
+      const co = byNum.get(cn);
+      if (!co || !co.streamBytes) continue;
+      let bytes: Uint8Array<ArrayBuffer> = co.streamBytes;
+      if (co.flate) {
+        try {
+          bytes = await inflateZlib(co.streamBytes);
+        } catch {
+          continue;
+        }
+      }
+      const str = decodePdfBytes(bytes);
+      const toks = tokenizePdfContent(str);
+
+      const valStack: any[] = [];
+      let ctm = [1, 0, 0, 1, 0, 0];
+      const ctmStack: number[][] = [];
+      for (const tk of toks) {
+        if (tk.t === "num") {
+          valStack.push({ type: "num", v: tk.v });
+          continue;
+        }
+        if (tk.t === "name") {
+          valStack.push({ type: "name", v: tk.v });
+          continue;
+        }
+        if (tk.t === "op") {
+          const op = tk.v;
+          if (op === "q") {
+            ctmStack.push([...ctm]);
+            valStack.length = 0;
+            continue;
+          }
+          if (op === "Q") {
+            const prev = ctmStack.pop();
+            if (prev) ctm = prev;
+            valStack.length = 0;
+            continue;
+          }
+          if (op === "cm") {
+            const nums = valStack
+              .splice(-6)
+              .map((x: any) => (x && x.type === "num" ? x.v : 0));
+            if (nums.length === 6) ctm = mul(ctm, nums);
+            valStack.length = 0;
+            continue;
+          }
+          if (op === "Do") {
+            const top = valStack.pop();
+            if (top && top.type === "name") {
+              placements.push({ name: String(top.v).replace(/^\//, ""), ctm: [...ctm] });
+            }
+            valStack.length = 0;
+            continue;
+          }
+          valStack.length = 0;
+          continue;
+        }
+        // ignore str/ao/ac/do/dc
+      }
+    }
+
+    for (const pl of placements) {
+      const imgNum = xmap.get(pl.name);
+      if (imgNum === undefined) continue;
+      const io = byNum.get(imgNum);
+      if (!io || !io.streamBytes) continue;
+      const isImage = /\/Subtype\s*\/Image/.test(io.dictText);
+      if (!isImage) continue;
+
+      // فقط DCTDecode (JPEG) — الأنواع الأخرى تتطلب فك ترميز إضافي
+      const isDct = /\/Filter\s*\[\s*\/DCTDecode\s*\]/.test(io.dictText) || /\/Filter\s*\/DCTDecode/.test(io.dictText);
+      if (!isDct) continue;
+
+      const jpegBytes = io.streamBytes;
+      // تحقق من SOI (FF D8)
+      if (jpegBytes.length < 2 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) continue;
+
+      const wMatch = io.dictText.match(/\/Width\s+(\d+)/);
+      const hMatch = io.dictText.match(/\/Height\s+(\d+)/);
+      const bb = bboxOf(pl.ctm);
+      result.push({
+        jpegBytes,
+        xPt: bb.x,
+        yPt: bb.y,
+        wPt: bb.w || (wMatch ? +wMatch[1] : 100),
+        hPt: bb.h || (hMatch ? +hMatch[1] : 100),
+        pageWidthPt: pageW,
+        pageHeightPt: pageH,
+      });
+    }
+  }
+
+  return result;
+}
+

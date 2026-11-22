@@ -269,9 +269,16 @@ export function PdfToWordDialog({ open, onOpenChange }: PdfToWordDialogProps) {
                 {result.fileName}
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                {result.lineCount} سطرًا · {result.charCount.toLocaleString("ar-EG")} حرفًا
+                {result.scanned
+                  ? `ملف ممسوح ضوئيًا: ${result.pageCount} صفحة (صور) · تم إنشاء Word يحتوي على صور الصفحات`
+                  : `${result.lineCount} سطرًا · ${result.charCount.toLocaleString("ar-EG")} حرفًا`}
               </p>
             </div>
+            {result.scanned && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                ملاحظة: النص غير قابل للتحديد/التحرير (الملف الأصلي صور). لاستخراج النص استخدم أداة OCR.
+              </p>
+            )}
             <p className="text-xs text-muted-foreground">
               يمكنك تنزيل ملف Word أو تحويل ملف آخر.
             </p>
