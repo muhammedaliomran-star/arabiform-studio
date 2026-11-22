@@ -444,12 +444,27 @@ const buildPdfFontMaps = async (
   pageDict: string,
   byNum: Map<number, PdfObject>
 ): Promise<Map<string, PdfFont>> => {
-  let resText = pageDict;
-  const resRef = pageDict.match(/\/Resources\s+(\d+)\s+\d+\s+R/);
-  if (resRef) {
-    const ro = byNum.get(+resRef[1]);
-    if (ro) resText = ro.dictText;
-  }
+  // /Resources قد يُورَث من كائن Pages (الأب) — نمشي في السلسلة parent.
+  const resolveResText = (dict: string, seen: Set<number> = new Set()): string => {
+    const rr = dict.match(/\/Resources\s+(\d+)\s+\d+\s+R/);
+    if (rr) {
+      const ro = byNum.get(+rr[1]);
+      if (ro) return ro.dictText;
+    }
+    const inline = dict.match(/\/Resources\s*<<([\s\S]*?)>>/);
+    if (inline) return "<<" + inline[1] + ">>";
+    const parentRef = dict.match(/\/Parent\s+(\d+)\s+\d+\s+R/);
+    if (parentRef) {
+      const pnum = +parentRef[1];
+      if (!seen.has(pnum)) {
+        seen.add(pnum);
+        const po = byNum.get(pnum);
+        if (po) return resolveResText(po.dictText, seen);
+      }
+    }
+    return dict;
+  };
+  let resText = resolveResText(pageDict);
   const maps = new Map<string, PdfFont>();
   const fontSec = resText.match(/\/Font\s*<<([\s\S]*?)>>/);
   if (!fontSec) return maps;
