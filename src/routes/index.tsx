@@ -9,6 +9,7 @@ import { Editor } from "@/components/istinsakh/editor";
 import { Filler } from "@/components/istinsakh/filler";
 import { Responses, ResponsesToolbar } from "@/components/istinsakh/responses";
 import { DocImportDialog } from "@/components/istinsakh/doc-import-dialog";
+import { PdfToWordDialog } from "@/components/istinsakh/pdf-to-word-dialog";
 import { useFormsStore } from "@/hooks/use-forms-store";
 import { TEMPLATES, templateToForm } from "@/lib/form-templates";
 import type { Answer, FormDoc, Question, Store, FormResponse } from "@/lib/form-types";
@@ -46,6 +47,7 @@ function HomePage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [docImportOpen, setDocImportOpen] = useState(false);
+  const [pdfToWordOpen, setPdfToWordOpen] = useState(false);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
 
   // Light mode is the default for first-time visitors.
@@ -274,6 +276,7 @@ function HomePage() {
           onBlank={createBlank}
           onImportJson={handleImportJson}
           onImportDoc={() => setDocImportOpen(true)}
+          onPdfToWord={() => setPdfToWordOpen(true)}
           onTemplate={handleTemplate}
           loading={loading}
           error={error}
@@ -284,6 +287,11 @@ function HomePage() {
           open={docImportOpen}
           onOpenChange={setDocImportOpen}
           onImport={handleImportDoc}
+        />
+
+        <PdfToWordDialog
+          open={pdfToWordOpen}
+          onOpenChange={setPdfToWordOpen}
         />
 
         <div className="mt-8 grid gap-8 md:grid-cols-[240px_1fr]">
