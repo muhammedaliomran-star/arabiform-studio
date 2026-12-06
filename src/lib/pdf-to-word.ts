@@ -13,7 +13,8 @@
   - لا يُرفع الملف لأي جهة — التحويل كله في المتصفح.
 =============================================================================*/
 
-import { readFileContent, extractPdfPageImages, type PdfPageImage } from "./file-readers";
+import { readFileContent } from "./file-readers";
+import { extractPdfPageImages, type PdfPageImage } from "./pdf-page-images";
 
 /*============================== CRC32 ======================================*/
 
@@ -221,124 +222,33 @@ export function buildDocx(lines: string[]): Uint8Array {
 
 /*============================== DOCX من صور (ملفات ممسوحة) ==================*/
 
-/** CRC32 (نسخة محلية لبناء PNG). */
-function crc32Local(data: Uint8Array): number {
-  let c = 0xffffffff;
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let cc = n;
-    for (let k = 0; k < 8; k++) cc = cc & 1 ? 0xedb88320 ^ (cc >>> 1) : cc >>> 1;
-    table[n] = cc >>> 0;
-  }
-  for (let i = 0; i < data.length; i++) c = table[(c ^ data[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-/** بناء PNG من بكسلات RGB/Gray (8-bit) باستخدام CompressionStream. */
-async function encodePng(
-  width: number,
-  height: number,
-  pixels: Uint8Array,
-  colorType: 0 | 2,
-): Promise<Uint8Array | null> {
-  try {
-    // scanlines: filter byte 0 + pixels
-    const channels = colorType === 2 ? 3 : 1;
-    const rowBytes = width * channels;
-    const raw = new Uint8Array(height * (rowBytes + 1));
-    for (let y = 0; y < height; y++) {
-      raw[y * (rowBytes + 1)] = 0;
-      raw.set(pixels.subarray(y * rowBytes, (y + 1) * rowBytes), y * (rowBytes + 1) + 1);
-    }
-    // zlib via CompressionStream('deflate')
-    const cs = new CompressionStream("deflate");
-    const writer = cs.writable.getWriter();
-    writer.write(raw);
-    writer.close();
-    const reader = cs.readable.getReader();
-    const chunks: Uint8Array[] = [];
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
-    }
-    let total = 0;
-    for (const ch of chunks) total += ch.length;
-    const deflated = new Uint8Array(total);
-    let pos = 0;
-    for (const ch of chunks) {
-      deflated.set(ch, pos);
-      pos += ch.length;
-    }
-
-    const enc = new TextEncoder();
-    // zlib header (CMF=0x78, FLG=0x9C) + deflate + adler32
-    // CompressionStream('deflate') already includes zlib wrapper? In browsers,
-    // 'deflate' produces zlib format (RFC1950) including header+trailer. So use directly.
-    const idat = deflated;
-
-    const signature = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-    // IHDR
-    const ihdr = new Uint8Array(13);
-    const iv = new DataView(ihdr.buffer);
-    iv.setUint32(0, width, false);
-    iv.setUint32(4, height, false);
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = colorType;
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
-
-    const makeChunk = (type: string, data: Uint8Array): Uint8Array => {
-      const typeBytes = enc.encode(type);
-      const out = new Uint8Array(4 + 4 + data.length + 4);
-      const dv = new DataView(out.buffer);
-      dv.setUint32(0, data.length, false);
-      out.set(typeBytes, 4);
-      out.set(data, 8);
-      // crc over type + data
-      const crcData = new Uint8Array(4 + data.length);
-      crcData.set(typeBytes, 0);
-      crcData.set(data, 4);
-      dv.setUint32(8 + data.length, crc32Local(crcData), false);
-      return out;
-    };
-
-    const parts: Uint8Array[] = [signature, makeChunk("IHDR", ihdr), makeChunk("IDAT", idat), makeChunk("IEND", new Uint8Array(0))];
-    let total2 = 0;
-    for (const p of parts) total2 += p.length;
-    const out = new Uint8Array(total2);
-    let o = 0;
-    for (const p of parts) {
-      out.set(p, o);
-      o += p.length;
-    }
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-/** بناء DOCX من صور صفحات PDF (للملفات الممسوحة). */
+/** بناء DOCX من صور صفحات PDF (للملفات الممسوحة) — قسم مستقل لكل صفحة. */
 export async function buildDocxFromImages(pages: PdfPageImage[]): Promise<Uint8Array> {
   const enc = new TextEncoder();
+  if (pages.length === 0) throw new Error("لا توجد صور لبناء ملف Word.");
 
-  // تجميع الصور حسب الصفحة (للترقيم)
-  const entries: { name: string; data: Uint8Array }[] = [];
-  const imageFiles: { fileName: string; bytes: Uint8Array; relId: number }[] = [];
-
-  // media files
-  let imgCounter = 0;
-  const pageImageRefs: { pageIdx: number; images: { relId: number; fileName: string; img: PdfPageImage }[] }[] = [];
-
-  for (let pi = 0; pi < pages.length; pi++) {
-    const img = pages[pi];
-    imgCounter++;
-    const fileName = `image${imgCounter}.jpeg`;
-    imageFiles.push({ fileName, bytes: img.jpegBytes, relId: imgCounter });
-    if (!pageImageRefs[pi]) pageImageRefs[pi] = { pageIdx: pi, images: [] };
-    pageImageRefs[pi].images.push({ relId: imgCounter, fileName, img });
+  // تجميع الصور حسب رقم الصفحة (مع الحفاظ على ترتيب الصفحات)
+  const groups: PdfPageImage[][] = [];
+  const byIdx = new Map<number, PdfPageImage[]>();
+  for (const img of pages) {
+    let arr = byIdx.get(img.pageIndex);
+    if (!arr) {
+      arr = [];
+      byIdx.set(img.pageIndex, arr);
+      groups.push(arr);
+    }
+    arr.push(img);
   }
+  groups.sort((a, b) => a[0].pageIndex - b[0].pageIndex);
+
+  // ملفات الوسائط: صورة واحدة لكل صورة PDF + معرّف علاقة لكل منها
+  const imageFiles: { fileName: string; bytes: Uint8Array; relId: number }[] = [];
+  const relOf = new Map<PdfPageImage, number>();
+  pages.forEach((img, i) => {
+    const relId = i + 1;
+    imageFiles.push({ fileName: `image${relId}.${img.ext}`, bytes: img.bytes, relId });
+    relOf.set(img, relId);
+  });
 
   // Content_Types
   const contentTypes =
@@ -347,6 +257,7 @@ export async function buildDocxFromImages(pages: PdfPageImage[]): Promise<Uint8A
     `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
     `<Default Extension="xml" ContentType="application/xml"/>` +
     `<Default Extension="jpeg" ContentType="image/jpeg"/>` +
+    `<Default Extension="png" ContentType="image/png"/>` +
     `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
     `</Types>`;
 
@@ -366,76 +277,83 @@ export async function buildDocxFromImages(pages: PdfPageImage[]): Promise<Uint8A
   }
   docRels += `</Relationships>`;
 
-  // page size from first page
-  const first = pages[0];
-  const pw = first ? first.pageWidthPt : 595.28;
-  const ph = first ? first.pageHeightPt : 841.89;
-  const landscape = pw > ph;
-  const wTwips = Math.round((landscape ? ph : pw) * 20);
-  const hTwips = Math.round((landscape ? pw : ph) * 20);
-  // Actually keep orientation as-is: w=pw, h=ph
-  const wTwips2 = Math.round(pw * 20);
-  const hTwips2 = Math.round(ph * 20);
-
-  // Build document.xml body
   const PT_TO_EMU = 12700;
-  let body = "";
   let imgId = 1;
-  let prevPage = -1;
 
-  for (let pi = 0; pi < pages.length; pi++) {
-    const img = pages[pi];
-    // page break between pages
-    if (pi > 0) {
-      body += `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`;
+  /** قطع صفحة بحجم الصفحة المعروضة لصورة ما. */
+  const sectionPr = (img: PdfPageImage, withType: boolean): string =>
+    `<w:sectPr>` +
+    (withType ? `<w:type w:val="nextPage"/>` : "") +
+    `<w:pgSz w:w="${Math.round(img.pageWidthPt * 20)}" w:h="${Math.round(img.pageHeightPt * 20)}"/>` +
+    `<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>` +
+    `<w:cols w:space="720"/>` +
+    `</w:sectPr>`;
+
+  /** فقرة تحوي صورة عائمة مرسومة داخل الصفحة (مع قطع صفحة اختياري). */
+  const anchorPara = (img: PdfPageImage, sect: string | null): string => {
+    // الإطار قبل التدوير + إزاحة مركزية عند تدوير 90/270 (الدوران حول المركز)
+    let cx = img.wPt;
+    let cy = img.hPt;
+    let ox = img.xPt;
+    let oy = img.yPt;
+    if (img.rot === 90 || img.rot === 270) {
+      cx = img.hPt;
+      cy = img.wPt;
+      ox = img.xPt + (img.wPt - cx) / 2;
+      oy = img.yPt + (img.hPt - cy) / 2;
     }
-    const xEmu = Math.round(img.xPt * PT_TO_EMU);
-    const yEmu = Math.round((img.pageHeightPt - img.yPt - img.hPt) * PT_TO_EMU);
-    const wEmu = Math.round(img.wPt * PT_TO_EMU);
-    const hEmu = Math.round(img.hPt * PT_TO_EMU);
-    const relId = pi + 1;
-
-    const anchor =
+    const xEmu = Math.round(ox * PT_TO_EMU);
+    const yEmu = Math.round(oy * PT_TO_EMU);
+    const wEmu = Math.round(cx * PT_TO_EMU);
+    const hEmu = Math.round(cy * PT_TO_EMU);
+    const relId = relOf.get(img) ?? 1;
+    const id = imgId++;
+    const rotAttr = img.rot ? ` rot="${img.rot * 600000}"` : "";
+    return (
       `<w:p>` +
-      `<w:r>` +
-      `<w:drawing>` +
-      `<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${imgId}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">` +
+      (sect ? `<w:pPr>${sect}</w:pPr>` : "") +
+      `<w:r><w:drawing>` +
+      `<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">` +
       `<wp:simplePos x="0" y="0"/>` +
       `<wp:positionH relativeFrom="page"><wp:posOffset>${xEmu}</wp:posOffset></wp:positionH>` +
       `<wp:positionV relativeFrom="page"><wp:posOffset>${yEmu}</wp:posOffset></wp:positionV>` +
       `<wp:extent cx="${wEmu}" cy="${hEmu}"/>` +
       `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
       `<wp:wrapNone/>` +
-      `<wp:docPr id="${imgId}" name="Picture ${imgId}"/>` +
-      `<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/></wp:cNvGraphicFramePr>` +
-      `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+      `<wp:docPr id="${id}" name="Picture ${id}"/>` +
+      `<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+      `<a:graphic>` +
       `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
-      `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
-      `<pic:nvPicPr><pic:cNvPr id="${imgId}" name="image${imgId}.jpeg"/><pic:cNvPicPr/></pic:nvPicPr>` +
-      `<pic:blipFill><a:blip r:embed="rId${relId}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-      `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${wEmu}" cy="${hEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+      `<pic:pic>` +
+      `<pic:nvPicPr><pic:cNvPr id="${id}" name="image${relId}.${img.ext}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+      `<pic:blipFill><a:blip r:embed="rId${relId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+      `<pic:spPr><a:xfrm${rotAttr}><a:off x="0" y="0"/><a:ext cx="${wEmu}" cy="${hEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
       `</pic:pic>` +
       `</a:graphicData>` +
       `</a:graphic>` +
       `</wp:anchor>` +
-      `</w:drawing>` +
-      `</w:r>` +
-      `</w:p>`;
-    body += anchor;
-    imgId++;
-  }
+      `</w:drawing></w:r></w:p>`
+    );
+  };
 
-  const sectPr =
-    `<w:sectPr>` +
-    `<w:pgSz w:w="${wTwips2}" w:h="${hTwips2}"/>` +
-    `<w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>` +
-    `<w:cols w:space="720"/>` +
-    `</w:sectPr>`;
+  // بناء الجسم: قسم لكل صفحة (آخر فقرة في القسم يحمل مقطع الصفحة التالية)
+  let body = "";
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const isLastGroup = gi === groups.length - 1;
+    for (let k = 0; k < g.length; k++) {
+      const isLastPara = k === g.length - 1;
+      body += anchorPara(g[k], isLastPara && !isLastGroup ? sectionPr(g[k], true) : null);
+    }
+  }
+  // مقطع القسم الأخير في نهاية الجسم
+  const lastGroup = groups[groups.length - 1];
+  body += sectionPr(lastGroup[lastGroup.length - 1], false);
 
   const documentXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
-    `<w:body>${body}${sectPr}</w:body>` +
+    `<w:body>${body}</w:body>` +
     `</w:document>`;
 
   // Build zip entries
@@ -488,8 +406,22 @@ export async function convertPdfToWord(
     const msg = err instanceof Error ? err.message : String(err);
     if (!msg.startsWith(NO_TEXT_PREFIX)) throw err;
     // ملف ممسوح ضوئيًا (أو بدون نص) — نستخرج صور الصفحات ونبني Word منها.
-    const images = await extractPdfPageImages(file);
-    if (images.length === 0) throw err;
+    let images: PdfPageImage[] = [];
+    try {
+      images = await extractPdfPageImages(file);
+    } catch {
+      images = [];
+    }
+    if (images.length === 0) {
+      throw new Error(
+        msg +
+          "\n\n" +
+          "تعذّر أيضًا استخراج صور الصفحات من هذا الملف (قد يكون مشفّرًا أو بصيغة صور غير مدعومة مثل JBIG2 أو JPEG2000). " +
+          "الحلول: (1) افتح الملف واطبعه إلى PDF جديد عبر \"اطبع → حفظ كـ PDF\" ثم حوّل الملف الجديد. " +
+          "(2) احفظ صفحات الملف كصور وأدرجها في وورد يدويًا. " +
+          "(3) انسخ نص الأسئلة من الملف يدويًا والصقه في مربع النص أدناه واستورد من النص مباشرة.",
+      );
+    }
     onStage?.("building");
     const bytes = await buildDocxFromImages(images);
     onStage?.("done");
@@ -502,7 +434,7 @@ export async function convertPdfToWord(
       charCount: 0,
       lineCount: 0,
       scanned: true,
-      pageCount: images.length,
+      pageCount: new Set(images.map((im) => im.pageIndex)).size,
     };
   }
 

@@ -45,7 +45,7 @@ const parseZipLocalHeader = (
 };
 
 /** فك ضغط تدفق مضغوط بـ Flate/deflate باستخدام DecompressionStream المدمج في المتصفح. */
-async function inflateFlate(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+export async function inflateFlate(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const blob = new Blob([data]);
   const stream = blob.stream().pipeThrough(new DecompressionStream("deflate-raw"));
   const buf = await new Response(stream).arrayBuffer();
@@ -248,8 +248,36 @@ const STREAM_MARKER = new TextEncoder().encode("stream");
 const ENDSTREAM_MARKER = new TextEncoder().encode("endstream");
 const ENDOBJ_MARKER = new TextEncoder().encode("endobj");
 
+/**
+ * إيجاد كلمة stream الحقيقية داخل كائن PDF.
+ * بعض الملفات تكتب القاموس `>>stream` بلا مسافة بين الرمزين، لذا لا يكفي
+ * فحص المسافة السابقة. المعيار الآمن: تُتخطى جميع التطابقات التي ليست جزءاً
+ * من endstream أو من داخل نص/اسم، وتُقبل المطابقة التي تسبقها نهاية قاموس >>
+ * (مع تخطي المسافات) أو — كبديل أخير — أول مطابقة تليها مسافة/نهاية سطر.
+ */
+const findStreamKeyword = (raw: Uint8Array): number => {
+  let from = 0;
+  let fallback = -1;
+  for (;;) {
+    const idx = indexOfBytes(raw, STREAM_MARKER, from);
+    if (idx < 0) break;
+    from = idx + STREAM_MARKER.length;
+    // جزء من endstream؟
+    if (idx >= 3 && raw[idx - 3] === 0x65 && raw[idx - 2] === 0x6e && raw[idx - 1] === 0x64) continue;
+    // يجب أن تليها مسافة/نهاية سطر (وإلا فهي امتداد لاسم مثل /streams)
+    const nx = idx + STREAM_MARKER.length;
+    if (nx < raw.length && !isPdfWs(raw[nx])) continue;
+    // تخطي المسافات للخلف: نتوقع نهاية القاموس >>
+    let p = idx - 1;
+    while (p >= 0 && isPdfWs(raw[p])) p--;
+    if (p >= 0 && raw[p] === 0x3e) return idx; // ">"
+    if (fallback < 0) fallback = idx;
+  }
+  return fallback;
+};
+
 /** تدفقات FlateDecode في PDF بصيغة zlib (RFC 1950) — تختلف عن deflate الخام في ZIP/docx. */
-async function inflateZlib(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+export async function inflateZlib(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const blob = new Blob([data]);
   const stream = blob.stream().pipeThrough(new DecompressionStream("deflate"));
   const buf = await new Response(stream).arrayBuffer();
@@ -257,7 +285,7 @@ async function inflateZlib(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<Ar
 }
 
 /** فك ترميز بايتس كنص لاتيني خام (بايت = رمز) دون تأثر جدول محارف النظام. */
-const decodePdfBytes = (u8: Uint8Array): string => {
+export const decodePdfBytes = (u8: Uint8Array): string => {
   // TextDecoder بترميز "latin1" يحوّل نطاق 0x80-0x9F إلى رموز مختلفة، لذا نفك يدوياً.
   const CHUNK = 8192;
   let out = "";
@@ -270,7 +298,7 @@ const decodePdfBytes = (u8: Uint8Array): string => {
   return out;
 };
 
-type PdfObject = {
+export type PdfObject = {
   num: number;
   dictText: string;
   streamBytes: Uint8Array<ArrayBuffer> | null;
@@ -288,7 +316,7 @@ const parsePdfDec = (u8: Uint8Array, s: number, e: number): number => {
 };
 
 /** مسح الكائنات على مستوى البايتات: الإزاحات دائماً مطابقة للملف الأصلي. */
-const scanPdfObjects = (
+export const scanPdfObjects = (
   data: Uint8Array
 ): Array<{ num: number; start: number; end: number }> => {
   const objs: Array<{ num: number; start: number; end: number }> = [];
@@ -319,22 +347,15 @@ const scanPdfObjects = (
 };
 
 /** تجهيز كائن واحد: نص القاموس + بايتس التدفق (إن وجد) بدقة /Length. */
-const loadPdfObject = (
+export const loadPdfObject = (
   data: Uint8Array,
   o: { num: number; start: number; end: number }
 ): PdfObject => {
   const raw = data.slice(o.start, o.end);
-  let streamKw = indexOfBytes(raw, STREAM_MARKER, 0);
+  const streamKw = findStreamKeyword(raw);
   let dictText: string;
   let streamBytes: Uint8Array<ArrayBuffer> | null = null;
   let flate = false;
-
-  // علامة stream الحقيقية تسبقها مسافة/سطر؛ أي تطابق سابق (داخل اسم مثل
-  // /LastModified أو /PageLayout) يُتجاهل ويُبحث عن الموضع الصحيح.
-  if (streamKw > 0 && !isPdfWs(raw[streamKw - 1])) {
-    const retry = indexOfBytes(raw, STREAM_MARKER, streamKw + STREAM_MARKER.length);
-    if (retry >= 0) streamKw = retry;
-  }
 
   if (streamKw >= 0) {
     dictText = decodePdfBytes(raw.slice(0, streamKw));
@@ -365,7 +386,7 @@ const loadPdfObject = (
 };
 
 /** استخراج كائنات ObjStm (كائنات مضغوطة داخل تدفق واحد — شائعة في PDF 1.5+). */
-const expandObjStreams = async (objs: PdfObject[]): Promise<PdfObject[]> => {
+export const expandObjStreams = async (objs: PdfObject[]): Promise<PdfObject[]> => {
   const extra: PdfObject[] = [];
   for (const o of objs) {
     if (!o.streamBytes || !/\/Type\s*\/ObjStm/.test(o.dictText)) continue;
@@ -507,18 +528,25 @@ type PdfToken =
   | { t: "num"; v: number }
   | { t: "name"; v: string }
   | { t: "op"; v: string }
+  | { t: "img"; dictText: string; data: Uint8Array } // صورة داخلية BI...ID...EI
   | { t: "ao" } // فتح مصفوفة [
   | { t: "ac" } // إغلاق مصفوفة ]
   | { t: "do" } // فتح قاموس <<
   | { t: "dc" }; // إغلاق قاموس >>
 
-/** تقطيع تيار محتوى الصفحة إلى رموز (سلاسل، أسماء، أرقام، أوامر). */
-const tokenizePdfContent = (str: string): PdfToken[] => {
+/**
+ * تقطيع تيار محتوى الصفحة إلى رموز (سلاسل، أسماء، أرقام، أوامر).
+ * بيانات الصور الداخلية BI...ID...EI تتخطى دائماً (قد تحمل بايتات ثنائية
+ * تفسد التقطيع) — تُدرَج كرمز "img" عند تفعيل inlineImages فقط.
+ */
+export const tokenizePdfContent = (str: string, inlineImages = false): PdfToken[] => {
   const toks: PdfToken[] = [];
   let i = 0;
   const n = str.length;
   const isWs = (c: string) => c === " " || c === "\n" || c === "\r" || c === "\t" || c === "\f" || c === "\0";
   const isDelim = (c: string) => "()<>[]{/%".indexOf(c) >= 0;
+  let inInline = false; // داخل قاموس صورة داخلية BI ... ID
+  let inlineStart = 0; // موضع بداية قاموس الصورة الداخلية
 
   while (i < n) {
     const c = str[i];
@@ -611,8 +639,57 @@ const tokenizePdfContent = (str: string): PdfToken[] => {
       toks.push({ t: "num", v: parseFloat(num) || 0 });
       continue;
     }
+    const opStart = i;
     let op = "";
     while (i < n && !isWs(str[i]) && !isDelim(str[i])) { op += str[i]; i++; }
+
+    if (op === "BI") {
+      inInline = true;
+      inlineStart = opStart;
+      toks.push({ t: "op", v: op });
+      continue;
+    }
+    if (inInline && op === "ID") {
+      // صورة داخلية: القاموس بين BI وID، ثم بيانات ثنائية تنتهي بـ EI.
+      const dictText = str.slice(inlineStart, opStart);
+      let p = i;
+      if (p < n && isWs(str[p])) {
+        p++;
+        if (str[p - 1] === "\r" && str[p] === "\n") p++;
+      }
+      const dataStart = p;
+      let dataEnd = n;
+      let after = n;
+      const isAhx = /\/(?:F|Filter)\s*\/(?:AHx|ASCIIHexDecode)(?![\w.#])/.test(dictText);
+      const isA85 = /\/(?:F|Filter)\s*\/(?:A85|ASCII85Decode)(?![\w.#])/.test(dictText);
+      if (isAhx) {
+        const gt = str.indexOf(">", dataStart); // بيانات hex تنتهي بـ >
+        if (gt >= 0) { dataEnd = gt; after = gt + 1; }
+      } else if (isA85) {
+        const t = str.indexOf("~>", dataStart); // بيانات ASCII85 تنتهي بـ ~>
+        if (t >= 0) { dataEnd = t; after = t + 2; }
+      } else {
+        // EI مسبوق بمسافة ومحاط بمسافة/حدود — الباحث عن التسلسل داخل البيانات وحده يكفي.
+        for (let q = dataStart; q + 1 < n; q++) {
+          if (str[q] !== "E" || str[q + 1] !== "I") continue;
+          if (q > dataStart && !isWs(str[q - 1])) continue;
+          const nx = str[q + 2];
+          if (nx !== undefined && !isWs(nx) && !isDelim(nx)) continue;
+          dataEnd = q;
+          after = q + 2;
+          break;
+        }
+      }
+      const bytes = new Uint8Array(Math.max(0, dataEnd - dataStart));
+      for (let k = 0; k < bytes.length; k++) bytes[k] = str.charCodeAt(dataStart + k) & 0xff;
+      while (after < n && isWs(str[after])) after++;
+      i = after;
+      inInline = false;
+      if (inlineImages) toks.push({ t: "img", dictText, data: bytes });
+      else toks.push({ t: "op", v: "ID" });
+      continue;
+    }
+    if (op === "EI") inInline = false;
     toks.push({ t: "op", v: op });
   }
   return toks;
@@ -827,22 +904,45 @@ const fixPdfRtlText = (text: string): string =>
 
 /*--------------------------- شجرة الصفحات ---------------------------*/
 
-const findPdfPages = (byNum: Map<number, PdfObject>): number[] => {
-  for (const o of byNum.values()) {
-    if (/\/Type\s*\/Pages(?![a-zA-Z])/.test(o.dictText)) {
-      const km = o.dictText.match(/\/Kids\s*\[([\s\S]*?)\]/);
-      if (km) {
-        const refs = km[1].match(/\d+\s+\d+\s+R/g) || [];
-        const nums = refs.map((r) => parseInt(r, 10)).filter((x) => !isNaN(x));
-        if (nums.length) return nums;
-      }
+export const findPdfPages = (byNum: Map<number, PdfObject>): number[] => {
+  const pageNums: number[] = [];
+  const seenPages = new Set<number>();
+  const seenNodes = new Set<number>();
+  const addPage = (num: number) => {
+    if (!seenPages.has(num)) {
+      seenPages.add(num);
+      pageNums.push(num);
     }
+  };
+  const isPagesNode = (d: string) => /\/Type\s*\/Pages(?![a-zA-Z])/.test(d);
+  const isPageNode = (d: string) => /\/Type\s*\/Page(?![a-zA-Z])/.test(d);
+
+  // شجرة الصفحات قد تكون متداخلة (عقد Pages داخل Pages) — نزورها كاملة.
+  const walk = (o: PdfObject) => {
+    if (seenNodes.has(o.num)) return;
+    seenNodes.add(o.num);
+    const km = o.dictText.match(/\/Kids\s*\[([\s\S]*?)\]/);
+    const refs = km ? km[1].match(/\d+\s+\d+\s+R/g) || [] : [];
+    if (refs.length === 0) {
+      if (isPageNode(o.dictText)) addPage(o.num);
+      return;
+    }
+    for (const r of refs) {
+      const kid = byNum.get(parseInt(r, 10));
+      if (!kid) continue;
+      if (isPagesNode(kid.dictText)) walk(kid);
+      else if (isPageNode(kid.dictText)) addPage(kid.num);
+      else if (/\/Kids\s*\[/.test(kid.dictText)) walk(kid);
+      else addPage(kid.num);
+    }
+  };
+
+  for (const o of byNum.values()) if (isPagesNode(o.dictText)) walk(o);
+
+  if (pageNums.length === 0) {
+    for (const o of byNum.values()) if (isPageNode(o.dictText)) addPage(o.num);
   }
-  const fallback: number[] = [];
-  for (const o of byNum.values()) {
-    if (/\/Type\s*\/Page(?![a-zA-Z])/.test(o.dictText)) fallback.push(o.num);
-  }
-  return fallback;
+  return pageNums;
 };
 
 /*------------------------------------------------------------------------------
@@ -1246,231 +1346,3 @@ export function conversionHint(file: File): string {
   }
   return `نوع الملف "${ext}" غير مدعوم للاستيراد النصي.`;
 }
-
-
-
-/*============================== صور صفحات PDF (للملفات الممسوحة) ==============*/
-
-/** صورة صفحة مستخرجة من PDF (عادةً JPEG من تدفق DCTDecode). */
-export type PdfPageImage = {
-  jpegBytes: Uint8Array;
-  xPt: number;
-  yPt: number;
-  wPt: number;
-  hPt: number;
-  pageWidthPt: number;
-  pageHeightPt: number;
-};
-
-/** استخراج صور الصفحات من PDF (للملفات الممسوحة ضوئيًا بلا نص). */
-export async function extractPdfPageImages(file: File): Promise<PdfPageImage[]> {
-  const arrayBuffer = await file.arrayBuffer();
-  const data = new Uint8Array(arrayBuffer);
-
-  if (decodePdfBytes(data.slice(0, 5)) !== "%PDF-") {
-    throw new Error("الملف ليس صيغة PDF صالحة.");
-  }
-
-  const objs = scanPdfObjects(data).map((o) => loadPdfObject(data, o));
-  const extras = await expandObjStreams(objs);
-  const byNum = new Map<number, PdfObject>();
-  for (const o of objs) byNum.set(o.num, o);
-  for (const o of extras) if (!byNum.has(o.num)) byNum.set(o.num, o);
-
-  const kids = findPdfPages(byNum);
-  const result: PdfPageImage[] = [];
-
-  const resolveResources = (dict: string, seen: Set<number> = new Set()): string => {
-    const rr = dict.match(/\/Resources\s+(\d+)\s+\d+\s+R/);
-    if (rr) {
-      const ro = byNum.get(+rr[1]);
-      if (ro) return ro.dictText;
-    }
-    const inline = dict.match(/\/Resources\s*<<([\s\S]*?)>>/);
-    if (inline) return "<<" + inline[1] + ">>";
-    const parentRef = dict.match(/\/Parent\s+(\d+)\s+\d+\s+R/);
-    if (parentRef) {
-      const pnum = +parentRef[1];
-      if (!seen.has(pnum)) {
-        seen.add(pnum);
-        const po = byNum.get(pnum);
-        if (po) return resolveResources(po.dictText, seen);
-      }
-    }
-    return dict;
-  };
-
-  const xobjectMap = (resText: string): Map<string, number> => {
-    const m = new Map<string, number>();
-    const sec = resText.match(/\/XObject\s*<<([\s\S]*?)>>/);
-    if (!sec) return m;
-    for (const ent of sec[1].matchAll(/\/([\w.+#-]+)\s+(\d+)\s+\d+\s+R/g)) {
-      m.set(ent[1], +ent[2]);
-    }
-    return m;
-  };
-
-  const mul = (a: number[], mm: number[]): number[] => {
-    const [a1, b1, c1, d1, e1, f1] = a;
-    const [a2, b2, c2, d2, e2, f2] = mm;
-    return [
-      a1 * a2 + c1 * b2,
-      b1 * a2 + d1 * b2,
-      a1 * c2 + c1 * d2,
-      b1 * c2 + d1 * d2,
-      a1 * e2 + c1 * f2 + e1,
-      b1 * e2 + d1 * f2 + f1,
-    ];
-  };
-
-  const bboxOf = (ctm: number[]) => {
-    const [a, b, c, d, e, f] = ctm;
-    const pts = [
-      [0, 0],
-      [1, 0],
-      [0, 1],
-      [1, 1],
-    ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
-    let xmin = Infinity,
-      ymin = Infinity,
-      xmax = -Infinity,
-      ymax = -Infinity;
-    for (const [x, y] of pts) {
-      if (x < xmin) xmin = x;
-      if (y < ymin) ymin = y;
-      if (x > xmax) xmax = x;
-      if (y > ymax) ymax = y;
-    }
-    return { x: xmin, y: ymin, w: xmax - xmin, h: ymax - ymin };
-  };
-
-  for (const pageNum of kids) {
-    const page = byNum.get(pageNum);
-    if (!page) continue;
-
-    const resText = resolveResources(page.dictText);
-    const xmap = xobjectMap(resText);
-
-    // MediaBox (قد يُورَث)
-    let mb = page.dictText.match(/\/MediaBox\s*\[([^\]]*)\]/);
-    if (!mb) {
-      const parentRef = page.dictText.match(/\/Parent\s+(\d+)\s+\d+\s+R/);
-      if (parentRef) {
-        const po = byNum.get(+parentRef[1]);
-        if (po) mb = po.dictText.match(/\/MediaBox\s*\[([^\]]*)\]/);
-      }
-    }
-    let pageW = 595.28,
-      pageH = 841.89;
-    if (mb) {
-      const nums = mb[1].trim().split(/\s+/).map(Number);
-      if (nums.length >= 4) {
-        pageW = nums[2] - nums[0];
-        pageH = nums[3] - nums[1];
-      }
-    }
-
-    // /Contents
-    const contentNums: number[] = [];
-    const cRef = page.dictText.match(/\/Contents\s+(\d+)\s+\d+\s+R/);
-    if (cRef) contentNums.push(+cRef[1]);
-    const cArr = page.dictText.match(/\/Contents\s*\[([\s\S]*?)\]/);
-    if (cArr) for (const r of cArr[1].match(/\d+\s+\d+\s+R/g) || []) contentNums.push(parseInt(r, 10));
-
-    const placements: { name: string; ctm: number[] }[] = [];
-    for (const cn of contentNums) {
-      const co = byNum.get(cn);
-      if (!co || !co.streamBytes) continue;
-      let bytes: Uint8Array<ArrayBuffer> = co.streamBytes;
-      if (co.flate) {
-        try {
-          bytes = await inflateZlib(co.streamBytes);
-        } catch {
-          continue;
-        }
-      }
-      const str = decodePdfBytes(bytes);
-      const toks = tokenizePdfContent(str);
-
-      const valStack: any[] = [];
-      let ctm = [1, 0, 0, 1, 0, 0];
-      const ctmStack: number[][] = [];
-      for (const tk of toks) {
-        if (tk.t === "num") {
-          valStack.push({ type: "num", v: tk.v });
-          continue;
-        }
-        if (tk.t === "name") {
-          valStack.push({ type: "name", v: tk.v });
-          continue;
-        }
-        if (tk.t === "op") {
-          const op = tk.v;
-          if (op === "q") {
-            ctmStack.push([...ctm]);
-            valStack.length = 0;
-            continue;
-          }
-          if (op === "Q") {
-            const prev = ctmStack.pop();
-            if (prev) ctm = prev;
-            valStack.length = 0;
-            continue;
-          }
-          if (op === "cm") {
-            const nums = valStack
-              .splice(-6)
-              .map((x: any) => (x && x.type === "num" ? x.v : 0));
-            if (nums.length === 6) ctm = mul(ctm, nums);
-            valStack.length = 0;
-            continue;
-          }
-          if (op === "Do") {
-            const top = valStack.pop();
-            if (top && top.type === "name") {
-              placements.push({ name: String(top.v).replace(/^\//, ""), ctm: [...ctm] });
-            }
-            valStack.length = 0;
-            continue;
-          }
-          valStack.length = 0;
-          continue;
-        }
-        // ignore str/ao/ac/do/dc
-      }
-    }
-
-    for (const pl of placements) {
-      const imgNum = xmap.get(pl.name);
-      if (imgNum === undefined) continue;
-      const io = byNum.get(imgNum);
-      if (!io || !io.streamBytes) continue;
-      const isImage = /\/Subtype\s*\/Image/.test(io.dictText);
-      if (!isImage) continue;
-
-      // فقط DCTDecode (JPEG) — الأنواع الأخرى تتطلب فك ترميز إضافي
-      const isDct = /\/Filter\s*\[\s*\/DCTDecode\s*\]/.test(io.dictText) || /\/Filter\s*\/DCTDecode/.test(io.dictText);
-      if (!isDct) continue;
-
-      const jpegBytes = io.streamBytes;
-      // تحقق من SOI (FF D8)
-      if (jpegBytes.length < 2 || jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8) continue;
-
-      const wMatch = io.dictText.match(/\/Width\s+(\d+)/);
-      const hMatch = io.dictText.match(/\/Height\s+(\d+)/);
-      const bb = bboxOf(pl.ctm);
-      result.push({
-        jpegBytes,
-        xPt: bb.x,
-        yPt: bb.y,
-        wPt: bb.w || (wMatch ? +wMatch[1] : 100),
-        hPt: bb.h || (hMatch ? +hMatch[1] : 100),
-        pageWidthPt: pageW,
-        pageHeightPt: pageH,
-      });
-    }
-  }
-
-  return result;
-}
-
